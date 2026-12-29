@@ -358,7 +358,7 @@ does not know what it planned last), and that shows as one more plan started and
 
 ## Tests
 
-Run `cargo test`. `default.nix` runs the tests as part of the package build, with git and
+Run `cargo test`. `nix/package.nix` runs the tests as part of the package build, with git and
 gnupg in the sandbox. The signature tests verify a real GitHub-signed commit of main
 (`testdata/signed-commit`, b3d359d7) with gpgv against the pinned key, and refuse it
 against GitHub's expired 2017 key (`testdata/web-flow-2017.asc`) and once it is changed. The NixOS VM test is `features/nix/vdeploy/test.nix`
