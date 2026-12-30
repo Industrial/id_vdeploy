@@ -33,12 +33,14 @@ instance Monad (Result e)
 --   Verified  every check holds;
 --   Missing   no cache has the record (yet): vci writes it after the build and
 --             the CVE scan, so the agent asks again on a Schedule
---             (`--attest-every`, up to `--attest-wait`) before it says so;
+--             (`--attest-every`, up to `--attest-wait`), and after that once
+--             per poll (#776). Never a final verdict: no failure, no refusal.
 --   Invalid   a record is there and fails a check, or this host cannot compute
 --             what it checks against. Final at once: waiting changes nothing.
 --
 -- What the agent does with it is the mode's (`--attest`): off, warn (log,
--- count, deploy anyway) or enforce (refuse: the host keeps its generation).
+-- count, deploy anyway) or enforce (refuse an invalid record, hold the switch
+-- for a missing one: either way the host keeps its generation).
 import std::sync::Arc
 
 import id_effect::{Effect, HNil, fail, succeed, suspend}

@@ -13,6 +13,8 @@
 --     is deterministic under the test executor's clock.
 import crate::dotfiles::Checkout
 
+import crate::report::Plan
+
 -- The tip of main as fetched: its sha, its commit time (Unix seconds), and
 -- whether GitHub signed it (a squash merge through the web UI is signed with
 -- GitHub's key). `signed` is what the commit object says (signedByGithub); what
@@ -138,7 +140,10 @@ pub data Status
   pub attest_failures u64
   pub attest_refused u64
   pub attest_superseded u64
+  pub attest_verified_late u64
   pub attest_last_ok (Option bool)
+  pub attest_awaited (Option Plan)
+  pub attest_asked_at u64
   pub base Totals
 
 -- The agent's counters as Prometheus totals (GH-221). `Status` counts what this
@@ -164,6 +169,7 @@ pub data Totals
   pub attest_failures   u64
   pub attest_refused    u64
   pub attest_superseded u64
+  pub attest_verified_late u64
 
 -- The totals now: the base plus this run.
 pub totals_of : &Status -> Totals
@@ -186,6 +192,7 @@ totals_of st =
     attest_failures = b.attest_failures + st.attest_failures,
     attest_refused = b.attest_refused + st.attest_refused,
     attest_superseded = b.attest_superseded + st.attest_superseded,
+    attest_verified_late = b.attest_verified_late + st.attest_verified_late,
   }
 
 -- The worker took `head` (at change count `changes`): it is done whatever
@@ -266,8 +273,9 @@ cache_fallback_with st = rust
       ..st
   }
 
--- Build provenance (#376): a verified record, or one that was missing or
--- invalid (a failure, whatever the mode), and whether enforce refused it.
+-- Build provenance (#376): a verified record, or an invalid one (a failure,
+-- whatever the mode), and whether enforce refused it. A missing record is
+-- neither (#776): it is awaited (`awaited_with`).
 pub attest_with : Status -> bool -> bool -> Status
 attest_with st ok refused = rust
   Status {
@@ -287,6 +295,58 @@ pub attest_superseded_with : Status -> Status
 attest_superseded_with st = rust
   Status {
       attest_superseded: st.attest_superseded + 1,
+      ..st
+  }
+
+-- A plan whose record was still missing when the wait ended (#776): awaited,
+-- asked for again after every poll from now on (`recheck_due`). No failure, no
+-- refusal.
+pub awaited_with : Status -> Plan -> Status
+awaited_with st p = rust
+  Status {
+      attest_asked_at: st.watch.polls,
+      attest_awaited: Some(p),
+      ..st
+  }
+
+-- Asked for an awaited record at this poll.
+pub asked_with : Status -> Status
+asked_with st = rust
+  Status {
+      attest_asked_at: st.watch.polls,
+      ..st
+  }
+
+-- Whether an awaited record is due another ask: once per poll, not per tick.
+pub recheck_due : &Status -> bool
+recheck_due st = st.attest_awaited.is_some () && st.watch.polls > st.attest_asked_at
+
+-- An awaited record arrived (#776): verified late, or invalid (a failure, and
+-- refused when enforce held the switch for it). No longer awaited.
+pub late_with : Status -> bool -> bool -> Status
+late_with st ok refused = rust
+  Status {
+      attest_verified_late: st.attest_verified_late + one(ok),
+      attest_awaited: None,
+      ..attest_with(st, ok, refused)
+  }
+
+-- Main moved past an awaited record's commit: no longer awaited; superseded
+-- when enforce held its switch (`held`), as during the wait.
+pub unawaited_with : Status -> bool -> Status
+unawaited_with st held = rust
+  Status {
+      attest_superseded: st.attest_superseded + one(held),
+      attest_awaited: None,
+      ..st
+  }
+
+-- An awaited switch that verified late: pending, to `out`.
+pub pending_with : Status -> String -> Status
+pending_with st out = rust
+  Status {
+      pending: true,
+      planned_out: Some(out),
       ..st
   }
 
