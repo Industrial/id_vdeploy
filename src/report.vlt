@@ -77,6 +77,12 @@ refused_for_attestation p = p.refused && (p.attestation.verdict == "missing" || 
 pub superseded : &Plan -> bool
 superseded p = p.attestation.verdict == "superseded"
 
+-- Whether enforce is holding a plan's switch for a record still missing
+-- when the wait ended (#776): not applied, not refused; asked for again after
+-- every poll until it arrives or main moves on. Under warn the plan switches.
+pub awaiting : &Plan -> bool
+awaiting p = !p.refused && p.attestation.verdict == "missing" && p.attestation.mode == "enforce"
+
 attestation_json : &Attestation -> String
 attestation_json a =
   mode =
@@ -160,6 +166,7 @@ line_of p =
   | superseded p              =
     newer = ((p.attestation.why.strip_prefix "main moved to ").and_then (\r -> (r.split ';').next ())).unwrap_or "a newer commit"
     "vdeploy: not applying {(short (&p.commit))} on {(p.host)}: superseded by {newer} before its build provenance arrived; planning the newer commit."
+  | awaiting p                = "vdeploy: not deploying {(short (&p.commit))} to {(p.host)} yet: its build provenance is still missing ({(p.attestation.why)}). Keeping the current generation until it arrives and verifies, or main moves on."
   | refused_for_attestation p = "vdeploy: not deploying {(short (&p.commit))} to {(p.host)}: attestation {(p.attestation.verdict)}: {(p.note)}. Keeping the current generation."
   | p.refused                 = "vdeploy: not deploying {(short (&p.commit))} to {(p.host)}: its signature does not verify ({(p.note)}). No bad mark; the next verified commit on main is deployed as usual."
   | p.switch && p.deploy      = "vdeploy: switching {(p.host)} from {from} to {(short (&p.commit))}{skipped}: {(p.out)} ({(p.realised)}); {(diff_words p)}. Deploy mode: applying, with a health check."
@@ -178,6 +185,7 @@ json_of p full =
   action =
     | p.refused    = "refused"
     | superseded p = "superseded"
+    | awaiting p   = "awaiting"
     | p.switch     = "switch"
     | _            = "none"
 
@@ -230,9 +238,11 @@ metrics st =
   out.push_str (&counter "vdeploy_eval_cache_fallbacks_total" "Records refused after they were accepted (the narinfo or the realised path disagreed): evaluated instead." t.cache_fallbacks)
   out.push_str (&counter "vdeploy_eval_seconds_saved_total" "Evaluation seconds the hits saved: vci's own eval time for each record taken." t.cache_saved)
   out.push_str (&counter "vdeploy_attest_verified_total" "Switching plans whose vci build-provenance record verified (#376)." t.attest_verified)
-  out.push_str (&counter "vdeploy_attest_failures_total" "Switching plans whose build-provenance record was missing or invalid, in warn or enforce mode (#376)." t.attest_failures)
+  out.push_str (&counter "vdeploy_attest_failures_total" "Switching plans whose build-provenance record was invalid, in warn or enforce mode (#376); a missing one is awaited, never a failure (#776)." t.attest_failures)
   out.push_str (&counter "vdeploy_attest_refused_total" "Switches refused in enforce mode for their build provenance: the host kept its generation (#376)." t.attest_refused)
   out.push_str (&counter "vdeploy_attest_superseded_total" "Switching plans not applied because main moved on while their build provenance was awaited; the newer commit is planned next (#376)." t.attest_superseded)
+  out.push_str (&counter "vdeploy_attest_verified_late_total" "Build-provenance records that verified only after the wait, at a later poll (#776)." t.attest_verified_late)
+  out.push_str (&gauge "vdeploy_attest_awaiting" "1 while a switching plan's build-provenance record, missing when the wait ended, is asked for again after every poll (#776)." (flag (st.attest_awaited.is_some ())))
   out.push_str "# HELP vdeploy_attest_mode Build-provenance checking (#376): 1 for the current mode.\n# TYPE vdeploy_attest_mode gauge\n"
   mode =
     | st.attest.is_empty () = "off"
@@ -273,7 +283,7 @@ publish_metrics dir st =
 
 -- The totals as counters.json (schema 1).
 pub totals_text : &Totals -> String
-totals_text t = format!("{{\"schema\":1,\"polls\":{},\"pollFailures\":{},\"headChanges\":{},\"plansStarted\":{},\"plansFinished\":{},\"plansFailed\":{},\"commitsSkipped\":{},\"commitsUnverified\":{},\"evalCacheHits\":{},\"evalCacheMisses\":{},\"evalCacheFallbacks\":{},\"evalSecondsSaved\":{},\"attestVerified\":{},\"attestFailures\":{},\"attestRefused\":{},\"attestSuperseded\":{}}}\n", t.polls, t.poll_failures, t.head_changes, t.started, t.finished, t.failed, t.skipped, t.unverified, t.cache_hits, t.cache_misses, t.cache_fallbacks, t.cache_saved, t.attest_verified, t.attest_failures, t.attest_refused, t.attest_superseded)
+totals_text t = format!("{{\"schema\":1,\"polls\":{},\"pollFailures\":{},\"headChanges\":{},\"plansStarted\":{},\"plansFinished\":{},\"plansFailed\":{},\"commitsSkipped\":{},\"commitsUnverified\":{},\"evalCacheHits\":{},\"evalCacheMisses\":{},\"evalCacheFallbacks\":{},\"evalSecondsSaved\":{},\"attestVerified\":{},\"attestFailures\":{},\"attestRefused\":{},\"attestSuperseded\":{},\"attestVerifiedLate\":{}}}\n", t.polls, t.poll_failures, t.head_changes, t.started, t.finished, t.failed, t.skipped, t.unverified, t.cache_hits, t.cache_misses, t.cache_fallbacks, t.cache_saved, t.attest_verified, t.attest_failures, t.attest_refused, t.attest_superseded, t.attest_verified_late)
 
 field : &Value -> &str -> u64
 field doc key = ((doc.get key).and_then (\v -> v.as_u64 ())).unwrap_or 0
@@ -305,6 +315,7 @@ totals_from text =
     attest_failures = field (&doc) "attestFailures",
     attest_refused = field (&doc) "attestRefused",
     attest_superseded = field (&doc) "attestSuperseded",
+    attest_verified_late = field (&doc) "attestVerifiedLate",
   })
 
 -- The totals a restart starts from: counters.json, or zero when there is none
@@ -643,6 +654,7 @@ rust
               attest_failures: 1,
               attest_refused: 1,
               attest_superseded: 4,
+              attest_verified_late: 3,
               ..Totals::default()
           };
           assert_eq!(totals_from(&totals_text(&t)), Ok(t.clone()));

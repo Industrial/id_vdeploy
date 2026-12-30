@@ -311,6 +311,10 @@ progress_of since status plan last =
         | action == "superseded" =
           -- Main moved on while the record was awaited (#376): the newer head is next.
           Waiting (format!("main moved past {}; planning the newer commit", short(&head)))
+        | action == "awaiting" =
+          -- Enforce holds the switch for a record still missing after the wait (#776).
+          why = (text_of (&attest) "why").unwrap_or_default ()
+          Settled (format!("not deploying main {} yet: its build provenance is still missing ({why}); it is asked for at every poll and applied when it verifies, the host keeps its current generation meanwhile", short(&head))) false
         | action == "refused" && (verdict == "missing" || verdict == "invalid") =
           why = (text_of plan "note").unwrap_or_default ()
           Settled (format!("not deploying main {}: its build provenance is {verdict} ({why}); the host keeps its current generation", short(&head))) false
@@ -530,6 +534,17 @@ rust
           assert_eq!(
               progress_of(100, &status, &plan, &None),
               Waiting("main moved past aaaaaaaaa; planning the newer commit".to_string())
+          );
+      }
+
+      #[test]
+      fn a_plan_whose_record_is_still_awaited_settles_the_wake_as_not_kept_yet_776() {
+          let head = sha40();
+          let status = json(&format!("{{\"polledAt\":100,\"head\":\"{head}\",\"done\":\"{head}\",\"planning\":false}}"));
+          let plan = json(&format!("{{\"commit\":\"{head}\",\"action\":\"awaiting\",\"mode\":\"deploy\",\"attestation\":{{\"verdict\":\"missing\",\"why\":\"no cache has it\"}}}}"));
+          assert_eq!(
+              progress_of(100, &status, &plan, &None),
+              Settled("not deploying main aaaaaaaaa yet: its build provenance is still missing (no cache has it); it is asked for at every poll and applied when it verifies, the host keeps its current generation meanwhile".to_string(), false)
           );
       }
   }

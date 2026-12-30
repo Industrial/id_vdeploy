@@ -542,8 +542,9 @@ instance Host Scripted
   dotfiles it head = succeed (Checkout::UpToDate head)
 
 -- A scripted attester (#376): a head in `attested` has a record that
--- verifies, once `attest_after` asks have gone unanswered; one in
--- `attest_invalid` has a record that does not; the rest have none.
+-- verifies, one in `attest_invalid` a record that does not, each once
+-- `attest_after` asks have gone unanswered (a late record, #776); the rest
+-- have none.
 pub scripted_attestation : &str -> &str -> nix_store_core::vattest::Record
 scripted_attestation sha out = nix_store_core::vattest::Record { builder = "vci@scripted".to_string (), target = "main".to_string (), commit = sha.to_string (), tree = "e".repeat 40, lock = "f".repeat 40, host = "machine".to_string (), drv = format!("/nix/store/{sha}.drv"), out = out.to_string (), closure = nix_store_core::vattest::closure_digest (&[out.to_string ()]), paths = 1, cve = "pass findings=0 critical=0 kev=0 new=0".to_string (), built_at = 0, sigs = Vec::new () }
 
@@ -551,7 +552,7 @@ instance Attester Scripted
   verdict : &Self -> String -> String -> Effect Verdict String HNil
   verdict it sha out =
     asked = it.attest_asks.fetch_add 1 Ordering::SeqCst
-    | it.attest_invalid.contains (&sha) = succeed (Verdict::Invalid ("no trusted signature (signed by drakkar-store-1)".to_string ()))
+    | it.attest_invalid.contains (&sha) && asked >= it.attest_after = succeed (Verdict::Invalid ("no trusted signature (signed by drakkar-store-1)".to_string ()))
     | it.attested.contains (&sha) && asked >= it.attest_after = succeed (Verdict::Verified (Box::new (scripted_attestation (&sha) (&out))))
     | _ = fail (format!("no cache has {sha}-machine.vattest"))
 

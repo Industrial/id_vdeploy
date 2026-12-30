@@ -38,9 +38,11 @@ instance Monad (Result e)
 -- rollback. The daemon passes its apply options on to that unit.
 -- `--attest warn|enforce` (#376): before a switching plan is applied, its
 -- toplevel's vattest record is fetched from each `--attest-cache` and checked
--- against the `--attest-key`s (attest.vlt); warn logs and counts a failure,
--- enforce refuses the switch. A missing record is asked for again every
--- `--attest-every` (1m), up to `--attest-wait` (45m).
+-- against the `--attest-key`s (attest.vlt); warn logs and counts an invalid
+-- record, enforce refuses the switch. A missing record is asked for again every
+-- `--attest-every` (1m), up to `--attest-wait` (45m), then once per poll until
+-- it arrives or main moves on (#776): awaited, never a failure or a refusal;
+-- enforce holds the switch meanwhile.
 -- Durations are bare seconds or a number with s, m, h or d.
 import nix_store_core::db
 

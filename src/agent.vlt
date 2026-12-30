@@ -7,6 +7,8 @@
 --   worker  every `tick`, on a spaced Schedule: read the Status and, when the
 --           decision core says so (watch.vlt `decide`), plan the newest head:
 --           verify, evaluate, realise (Fetcher, else Builder), diff, log.
+--           Otherwise, once per poll, ask again for an awaited build-
+--           provenance record (#776, `rechecked`).
 --
 -- The worker runs a plan to its end inside one step of its own repeat, and
 -- the poller only ever writes the Ref, so a plan in flight is never
@@ -28,7 +30,7 @@ import crate::common::{DeployError, now_secs}
 
 import crate::dotfiles::{Checkout, state_name}
 
-import crate::report::{Attestation, Plan, SAME, json_of, line_of, publish_metrics, publish_plan, publish_totals, skipped_in, superseded, totals_in}
+import crate::report::{Attestation, Plan, SAME, awaiting, json_of, line_of, publish_metrics, publish_plan, publish_totals, skipped_in, superseded, totals_in}
 
 import crate::attest::{Verdict, is_verified, name_of, why_of}
 
@@ -38,7 +40,7 @@ import crate::evalcache::{Lookup, cache_said}
 
 import nix_store_core::veval::Record
 
-import crate::watch::{attest_superseded_with, attest_with, cache_fallback_with, cache_hit_with, cache_miss_with}
+import crate::watch::{asked_with, attest_superseded_with, attest_with, awaited_with, cache_fallback_with, cache_hit_with, cache_miss_with, late_with, pending_with, recheck_due, unawaited_with}
 
 import crate::watch::{Decision, Head, Status, decide, failed_with, finished_with, observed, refused_with, taken, unobserved, woke_still}
 
@@ -346,7 +348,7 @@ plan_cycle caps s state head changes sig =
           Ok(planned_plan) => {
             // Build provenance (#376): checked after the plan, before anything is applied.
             let plan = ~attested(s.clone(), caps.clone(), state.clone(), planned_plan);
-            let pending = plan.switch && !plan.refused && !superseded(&plan);
+            let pending = plan.switch && !plan.refused && !superseded(&plan) && !awaiting(&plan);
             let out = plan.out.clone();
             let target = out.clone();
             ~reported(s.clone(), plan);
@@ -441,7 +443,13 @@ pub attest_said : &Settings -> &Plan -> Option String
 attest_said s p =
   | p.refused || superseded p = None
   | p.attestation.verdict == "verified" = Some (format!("vdeploy: attestation verified for {} on {}: {}", short(&p.commit), s.host, p.attestation.why))
+  | p.attestation.verdict == "missing" = Some (format!("vdeploy: build provenance of {} on {} still missing after {}s ({}): awaited, not failed (#776). Asked for again at every poll until it arrives or main moves on; {}", short(&p.commit), s.host, s.attest_wait, p.attestation.why, meanwhile(p)))
   | _ = Some (format!("vdeploy: attestation {} for {} on {}: {} (warn-only: deploying anyway)", p.attestation.verdict, short(&p.commit), s.host, p.attestation.why))
+
+meanwhile : &Plan -> &'static str
+meanwhile p =
+  | awaiting p = "keeping the current generation meanwhile."
+  | _ = "warn-only: deploying anyway."
 
 -- A plan that switches, in warn or enforce mode: its verdict, counted and
 -- published at once. Off, or nothing to switch: the plan as it is.
@@ -460,13 +468,18 @@ concluded_attest s state p v =
     effect! {
         let ok = is_verified(&v);
         let gone = matches!(v, Verdict::Superseded(_));
-        let refuse = s.attest == "enforce" && !ok && !gone;
+        // #776: a record still missing when the wait ends is never a final verdict.
+        let missing = matches!(v, Verdict::Missing(_));
+        let refuse = s.attest == "enforce" && !ok && !gone && !missing;
         let q = with_verdict(p, &v, refuse);
         if let Some(line) = attest_said(&s, &q) {
           eprintln!("{}", line);
         }
         if gone {
           ~state.update::<Never, HNil>(move |st| attest_superseded_with(st));
+        } else if missing {
+          let held = q.clone();
+          ~state.update::<Never, HNil>(move |st| awaited_with(st, held));
         } else {
           ~state.update::<Never, HNil>(move |st| attest_with(st, ok, refuse));
         }
@@ -488,8 +501,107 @@ acted : Caps -> Settings -> Ref Status -> Status -> Effect () Never HNil
 acted caps s state st =
   rust
     match decide(&st.watch, st.done.as_deref(), s.quiet_polls) {
-        Decision::Plan(head, changes) => cycle(caps, s, state, head, changes),
-        _ => succeed(()),
+        Decision::Plan(head, changes) => {
+            let (s2, r2) = (s.clone(), state.clone());
+            dropped(s2, r2, st).flat_map(move |_| cycle(caps, s, state, head, changes))
+        }
+        _ => rechecked(caps, s, state, st),
+    }
+
+-- ---------------------------------------------------------------- an awaited record (#776)
+-- Between plans, the record a plan was still missing when its wait ended:
+-- given up on when main has moved past its commit, else asked for once more
+-- after every poll (`recheck_due`). The worker's own Schedule is the retry.
+rechecked : Caps -> Settings -> Ref Status -> Status -> Effect () Never HNil
+rechecked caps s state st =
+  rust
+    match st.attest_awaited.clone() {
+        None => succeed(()),
+        Some(p) => {
+            if moved_past(&st, &p.commit).is_some() {
+                dropped(s, state, st)
+            } else if recheck_due(&st) {
+                asked_late(caps, s, state, p)
+            } else {
+                succeed(())
+            }
+        }
+    }
+
+-- Main moved past an awaited commit: no longer awaited. A switch enforce held
+-- is superseded (as during the wait); a warn plan was applied already.
+dropped : Settings -> Ref Status -> Status -> Effect () Never HNil
+dropped s state st =
+  rust
+    match st.attest_awaited.clone() {
+        None => succeed(()),
+        Some(p) => effect! {
+            let held = awaiting(&p);
+            let newer = moved_past(&st, &p.commit).map(|n| short(&n)).unwrap_or_else(|| "a newer commit".to_string());
+            if held {
+              eprintln!("vdeploy: not applying {} on {}: superseded by {} before its build provenance arrived; planning the newer commit.", short(&p.commit), s.host, newer);
+            }
+            ~state.update::<Never, HNil>(move |st| unawaited_with(st, held));
+            let now = ~state.get::<Never, HNil>();
+            ~metered(s, now)
+        },
+    }
+
+-- One more ask for an awaited record, and its verdict when it is there.
+asked_late : Caps -> Settings -> Ref Status -> Plan -> Effect () Never HNil
+asked_late caps s state p =
+  rust
+    effect! {
+        ~state.update::<Never, HNil>(move |st| asked_with(st));
+        let found = ~late_verdict(caps.clone(), p.commit.clone(), p.out.clone());
+        if let Some(v) = found {
+          ~concluded_late(caps, s, state, p, v);
+        }
+    }
+
+-- The record's verdict, None while it is still missing.
+late_verdict : Caps -> String -> String -> Effect (Option Verdict) Never HNil
+late_verdict caps sha out =
+  source = caps.source.clone ()
+  att = caps.attester.clone ()
+  rust
+    att.0.verdict(sha, out).map(Some).catch(|_| succeed(None)).flat_map(move |found| match found {
+        Some(v) => on_main(source, v).map(|v| Some(v).filter(|v| matches!(v, Verdict::Verified(_) | Verdict::Invalid(_)))),
+        None => succeed(None),
+    })
+
+-- An awaited record arrived. Verified late: counted, and the switch enforce
+-- held is reported and applied now. Invalid: a failure, and refused when
+-- enforce held the switch. Under warn the plan was applied already.
+concluded_late : Caps -> Settings -> Ref Status -> Plan -> Verdict -> Effect () Never HNil
+concluded_late caps s state p v =
+  rust
+    effect! {
+        let ok = is_verified(&v);
+        let held = awaiting(&p);
+        let refuse = held && !ok;
+        let q = with_verdict(p, &v, refuse);
+        if ok {
+          eprintln!("vdeploy: attestation verified late for {} on {}: {}", short(&q.commit), s.host, q.attestation.why);
+        } else if !held {
+          eprintln!("vdeploy: attestation {} for {} on {}, found after the wait: {} (warn-only: it was deployed)", q.attestation.verdict, short(&q.commit), s.host, q.attestation.why);
+        }
+        ~state.update::<Never, HNil>(move |st| late_with(st, ok, refuse));
+        if held {
+          let out = q.out.clone();
+          let target = out.clone();
+          ~reported(s.clone(), q);
+          if ok {
+            ~state.update::<Never, HNil>(move |st| pending_with(st, out));
+            if s.deploy {
+              let said = ~caps.deployer.0.apply(Some(target));
+              eprintln!("vdeploy: apply {}", said);
+              ~state.update::<Never, HNil>(move |st| applied_with(st, said));
+            }
+          }
+        }
+        let now = ~state.get::<Never, HNil>();
+        ~metered(s, now)
     }
 
 -- One worker step: plan the newest head if it is due, else nothing.
@@ -589,6 +701,8 @@ judged st =
         fail(DeployError::Unverified("main's head is not signed by a trusted key (see above)".to_string()))
     } else if st.attest_refused > 0 {
         fail(DeployError::Unverified("main's head has no build provenance that verifies (see above); the host keeps its generation".to_string()))
+    } else if st.attest_awaited.as_ref().is_some_and(awaiting) {
+        fail(DeployError::Unverified("main's head's build provenance is still missing (awaited, not refused: #776); the host keeps its generation".to_string()))
     } else if st.watch.head.is_none() {
         fail(DeployError::Fetch("main could not be fetched (see above)".to_string()))
     } else {
@@ -1177,7 +1291,7 @@ rust
       }
 
       #[test]
-      fn enforce_a_missing_record_is_asked_for_until_the_wait_is_up_then_refused_no_apply_no_bad_mark() {
+      fn enforce_a_record_still_missing_after_the_wait_is_awaited_never_refused_never_a_failure_not_applied_776() {
           let world = crate::caps::Scripted {
               heads: heads(1),
               build_secs: 1,
@@ -1185,20 +1299,115 @@ rust
           };
           let st = attest_run(world.clone(), "enforce", 600);
           assert!(logged(&world.deployer.log).is_empty());
-          // The first ask and five more, a minute apart (300 s / 60 s).
-          assert_eq!(asks(&world), 6);
+          // The first ask and five more, a minute apart (300 s / 60 s), then one
+          // more after (about) every poll: missing is never a final verdict.
+          assert!(asks(&world) > 6 + 100, "asked {} times", asks(&world));
+          assert!(asks(&world) <= 6 + st.watch.polls, "asked {} times in {} polls", asks(&world), st.watch.polls);
           assert_eq!(
-              (st.attest_verified, st.attest_failures, st.attest_refused, st.attest_last_ok, st.failed, st.pending),
-              (0, 1, 1, Some(false), 0, false)
+              (st.attest_verified, st.attest_failures, st.attest_refused, st.failed, st.pending),
+              (0, 0, 0, 0, false)
           );
-          // Done: not asked again until main moves.
           assert_eq!(st.done, Some("c1".to_string()));
+          assert_eq!(st.attest_awaited.as_ref().map(|p| p.commit.as_str()), Some("c1"));
+          let m = crate::report::metrics(&st);
+          assert!(m.contains("\nvdeploy_attest_awaiting 1\n"), "{m}");
+          assert!(m.contains("\nvdeploy_attest_refused_total 0\n"), "{m}");
+          // `--once` cannot wait: an enforce host whose record is still missing exits non-zero.
           assert!(
               id_effect::testing::run_test(once(crate::caps::scripted(crate::caps::Scripted {
                   heads: heads(1),
                   ..crate::caps::Scripted::default()
               }), attesting("enforce"))).into_result().is_err()
           );
+      }
+
+      #[test]
+      fn enforce_a_record_that_lands_after_the_wait_is_verified_late_and_applied_at_a_later_poll_776() {
+          // Six asks during the wait go unanswered, and two re-checks after it.
+          let world = crate::caps::Scripted {
+              heads: heads(1),
+              build_secs: 1,
+              attested: ["c1".to_string()].to_vec(),
+              attest_after: 8,
+              ..crate::caps::Scripted::default()
+          };
+          let st = attest_run(world.clone(), "enforce", 600);
+          assert_eq!(
+              logged(&world.deployer.log),
+              ["apply /nix/store/out-c1".to_string()].to_vec()
+          );
+          // Found at the ninth ask, and never asked again.
+          assert_eq!(asks(&world), 9);
+          assert_eq!(
+              (st.attest_verified, st.attest_verified_late, st.attest_failures, st.attest_refused, st.attest_last_ok, st.failed),
+              (1, 1, 0, 0, Some(true), 0)
+          );
+          assert!(st.attest_awaited.is_none());
+          let m = crate::report::metrics(&st);
+          assert!(m.contains("\nvdeploy_attest_awaiting 0\n"), "{m}");
+          assert!(m.contains("\nvdeploy_attest_verified_late_total 1\n"), "{m}");
+      }
+
+      #[test]
+      fn enforce_a_record_that_lands_after_the_wait_but_invalid_is_refused_then_776() {
+          let world = crate::caps::Scripted {
+              heads: heads(1),
+              build_secs: 1,
+              attest_invalid: ["c1".to_string()].to_vec(),
+              attest_after: 8,
+              ..crate::caps::Scripted::default()
+          };
+          let st = attest_run(world.clone(), "enforce", 600);
+          assert!(logged(&world.deployer.log).is_empty());
+          assert_eq!(asks(&world), 9);
+          assert_eq!(
+              (st.attest_verified, st.attest_verified_late, st.attest_failures, st.attest_refused, st.attest_last_ok),
+              (0, 0, 1, 1, Some(false))
+          );
+          assert!(st.attest_awaited.is_none());
+      }
+
+      #[test]
+      fn an_awaited_record_is_asked_for_once_per_poll_not_once_per_tick_776() {
+          let mut st = Status::default();
+          assert!(!recheck_due(&st));
+          st.attest_awaited = Some(refusal(&attesting("enforce"), &Head {
+              sha: "c1".to_string(),
+              time: 0,
+              signed: true,
+          }, &crate::signature::unverified("x"), crate::caps::Running {
+              rev: None,
+              toplevel: String::new(),
+          }, 0));
+          st.watch.polls = 7;
+          st.attest_asked_at = 7;
+          assert!(!recheck_due(&st));
+          st.watch.polls = 8;
+          assert!(recheck_due(&st));
+      }
+
+      #[test]
+      fn enforce_an_awaited_record_main_moves_on_superseded_the_newer_commit_is_verified_and_applied_776() {
+          // c1 for 400 polls (past its 300 s wait), then c2, whose record is there.
+          let mut hs: Vec<String> = std::iter::repeat_n("c1".to_string(), 400).collect();
+          hs.push("c2".to_string());
+          let world = crate::caps::Scripted {
+              heads: hs,
+              build_secs: 1,
+              attested: ["c2".to_string()].to_vec(),
+              ..crate::caps::Scripted::default()
+          };
+          let st = attest_run(world.clone(), "enforce", 600);
+          assert_eq!(
+              logged(&world.deployer.log),
+              ["apply /nix/store/out-c2".to_string()].to_vec()
+          );
+          assert_eq!(
+              (st.attest_superseded, st.attest_failures, st.attest_refused, st.attest_verified, st.attest_verified_late),
+              (1, 0, 0, 1, 0)
+          );
+          assert_eq!(st.done, Some("c2".to_string()));
+          assert!(st.attest_awaited.is_none());
       }
 
       #[test]
@@ -1237,7 +1446,7 @@ rust
       }
 
       #[test]
-      fn warn_a_missing_or_invalid_record_is_counted_and_logged_and_the_switch_is_applied_anyway() {
+      fn warn_an_invalid_record_is_a_failure_a_missing_one_is_awaited_both_are_applied_anyway() {
           let world = crate::caps::Scripted {
               heads: heads(1),
               build_secs: 1,
@@ -1263,7 +1472,32 @@ rust
               logged(&missing.deployer.log),
               ["apply /nix/store/out-c1".to_string()].to_vec()
           );
-          assert_eq!((st2.attest_failures, st2.attest_refused), (1, 0));
+          // #776: missing is no failure, in warn either; it is awaited.
+          assert_eq!((st2.attest_failures, st2.attest_refused), (0, 0));
+          assert!(st2.attest_awaited.is_some());
+          assert!(crate::report::metrics(&st2).contains("\nvdeploy_attest_awaiting 1\n"));
+      }
+
+      #[test]
+      fn warn_a_record_that_lands_after_the_wait_counts_verified_late_never_applied_twice_776() {
+          let world = crate::caps::Scripted {
+              heads: heads(1),
+              build_secs: 1,
+              attested: ["c1".to_string()].to_vec(),
+              attest_after: 8,
+              ..crate::caps::Scripted::default()
+          };
+          let st = attest_run(world.clone(), "warn", 600);
+          assert_eq!(
+              logged(&world.deployer.log),
+              ["apply /nix/store/out-c1".to_string()].to_vec()
+          );
+          assert_eq!(asks(&world), 9);
+          assert_eq!(
+              (st.attest_verified, st.attest_verified_late, st.attest_failures, st.attest_last_ok),
+              (1, 1, 0, Some(true))
+          );
+          assert!(st.attest_awaited.is_none());
       }
 
       #[test]
@@ -1362,15 +1596,47 @@ rust
       }
 
       #[test]
-      fn a_missing_record_with_main_still_is_missing_as_before() {
+      fn a_missing_record_with_main_still_is_awaited_not_superseded() {
           let world = crate::caps::Scripted {
               heads: heads(1),
               build_secs: 1,
               ..crate::caps::Scripted::default()
           };
           let st = attest_run(world.clone(), "warn", 600);
-          assert_eq!((st.attest_superseded, st.attest_failures), (0, 1));
+          assert_eq!((st.attest_superseded, st.attest_failures), (0, 0));
           assert_eq!(moved_past(&Status::default(), "c1"), None);
+      }
+
+      #[test]
+      fn an_awaited_plan_its_own_line_and_action_awaiting_in_enforce_switch_in_warn_776() {
+          let base = refusal(&attesting("enforce"), &Head {
+              sha: "c1".to_string(),
+              time: 0,
+              signed: true,
+          }, &crate::signature::unverified("x"), crate::caps::Running {
+              rev: None,
+              toplevel: String::new(),
+          }, 0);
+          let p = Plan {
+              refused: false,
+              switch: true,
+              note: String::new(),
+              ..base
+          };
+          let q = with_verdict(p.clone(), &Verdict::Missing("no cache has c1-machine.vattest".to_string()), false);
+          assert!(crate::report::awaiting(&q));
+          assert!(json_of(&q, false).contains("\"action\":\"awaiting\""));
+          assert!(line_of(&q).contains("Keeping the current generation until it arrives"), "{}", line_of(&q));
+          let said = attest_said(&attesting("enforce"), &q).unwrap_or_default();
+          assert!(said.contains("Asked for again at every poll"), "{said}");
+          let w = with_verdict(Plan {
+              attestation: crate::report::skipped_in("warn"),
+              ..p
+          }, &Verdict::Missing("no cache has it".to_string()), false);
+          assert!(!crate::report::awaiting(&w));
+          assert!(json_of(&w, false).contains("\"action\":\"switch\""));
+          let ws = attest_said(&attesting("warn"), &w).unwrap_or_default();
+          assert!(ws.contains("Asked for again at every poll") && ws.contains("deploying anyway"), "{ws}");
       }
 
       #[test]
