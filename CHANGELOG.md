@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.1 - 2026-12-30
+
+- fix(attest): a missing record is never a final verdict; ask again at every poll
+  (Industrial/nixos-dotfiles#776) (#1). A record still missing when `--attest-wait`
+  ends is awaited: asked for once per poll until it arrives or main moves on. Enforce
+  holds the switch (plan action `awaiting`) and applies it when the record verifies;
+  only a record that is there and fails a check is refused. Warn no longer counts a
+  missing record as a failure. New metrics `vdeploy_attest_awaiting` and
+  `vdeploy_attest_verified_late_total`.
+
 ## 0.1.0 - 2026-12-29
 
 First version in its own repository: extracted from
