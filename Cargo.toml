@@ -18,13 +18,13 @@ build = "build.rs"
 [dependencies]
 # One id_effect version per build (types do not unify): pinned exactly, like
 # nix-store-core and every other consumer.
-id_effect = "=0.13.0"
-id_effect_cli = "=0.13.0"
+id_effect = "=0.15.0"
+id_effect_cli = "=0.15.0"
 # The closure diff, as a library: vdiff's schema-1 `--json` report without a
 # second binary. Both from crates.io under their old names, so the source is
 # unchanged.
-vdiff = { package = "id_vdiff", version = "=0.1.1" }
-nix-store-core = { package = "id_vstore", version = "=0.1.0" }
+vdiff = { package = "id_vdiff", version = "=0.1.2" }
+nix-store-core = { package = "id_vstore", version = "=0.3.1" }
 # vdiff's report is JSON, and so is the plan.
 serde_json = "1"
 # nix eval and nix build run as tokio processes, awaited on the runtime's
