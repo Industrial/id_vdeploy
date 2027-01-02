@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 - 2027-01-02
+
+### Fixes and other changes
+
+- chore(deps): bump 4 dependencies to their latest releases (#5) (dd8af48)
+
 ## 0.1.1 - 2026-12-30
 
 - fix(attest): a missing record is never a final verdict; ask again at every poll
